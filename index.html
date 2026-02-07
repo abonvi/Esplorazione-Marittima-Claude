@@ -45,6 +45,7 @@
 <div id="hud">
   <div class="hud-panel" id="hud-nav">
     <div><span class="label">Velocit&agrave;</span><br><span class="value" id="hud-speed">0.0 kn</span></div>
+    <div style="margin-top:6px"><span class="label">Rotta</span><br><span class="value" id="hud-heading">000&deg;</span></div>
     <div style="margin-top:6px"><span class="label">Coordinate</span><br><span class="value" id="hud-coords">0.00&deg;N 0.00&deg;E</span></div>
   </div>
   <div class="hud-panel" id="hud-weather">
@@ -549,14 +550,16 @@ class World {
     // Remove far-away islands
     for (const [key, island] of this.islands) {
       if (!activeKeys.has(key)) {
-        scene.remove(island);
-        island.traverse(child => {
-          if (child.geometry) child.geometry.dispose();
-          if (child.material) {
-            if (Array.isArray(child.material)) child.material.forEach(m => m.dispose());
-            else child.material.dispose();
-          }
-        });
+        if (island) {
+          scene.remove(island);
+          island.traverse(child => {
+            if (child.geometry) child.geometry.dispose();
+            if (child.material) {
+              if (Array.isArray(child.material)) child.material.forEach(m => m.dispose());
+              else child.material.dispose();
+            }
+          });
+        }
         this.islands.delete(key);
       }
     }
@@ -657,6 +660,18 @@ class World {
       }
     }
 
+    // Shore foam ring
+    const foamGeo = new THREE.RingGeometry(size * 0.7, size * 1.05, 32);
+    foamGeo.rotateX(-Math.PI / 2);
+    const foamMat = new THREE.MeshBasicMaterial({
+      color: 0xddeeff, transparent: true, opacity: 0.25,
+      side: THREE.DoubleSide, depthWrite: false
+    });
+    const foam = new THREE.Mesh(foamGeo, foamMat);
+    foam.position.y = 0.3;
+    group.add(foam);
+
+    group.userData.radius = size * 0.7;
     scene.add(group);
     this.islands.set(key, group);
   }
@@ -687,16 +702,22 @@ class World {
     return g;
   }
 
-  // Check collision with islands (approximate)
+  // Check collision with islands (approximate) - returns push-back vector or null
   checkCollision(pos) {
     for (const [, island] of this.islands) {
       if (!island) continue;
       const dx = pos.x - island.position.x;
       const dz = pos.z - island.position.z;
       const dist = Math.sqrt(dx * dx + dz * dz);
-      if (dist < 8) return true; // collision radius
+      const collisionRadius = island.userData.radius || 10;
+      if (dist < collisionRadius) {
+        // Push boat outward
+        const nx = dx / (dist || 1);
+        const nz = dz / (dist || 1);
+        return { nx, nz, penetration: collisionRadius - dist };
+      }
     }
-    return false;
+    return null;
   }
 }
 
@@ -965,7 +986,10 @@ class NPCManager {
       const e = 1.5;
       const hf = waveFunc(npc.mesh.position.x + Math.sin(npc.angle) * e, npc.mesh.position.z + Math.cos(npc.angle) * e);
       const hb = waveFunc(npc.mesh.position.x - Math.sin(npc.angle) * e, npc.mesh.position.z - Math.cos(npc.angle) * e);
+      const hl = waveFunc(npc.mesh.position.x + Math.cos(npc.angle) * e, npc.mesh.position.z - Math.sin(npc.angle) * e);
+      const hr = waveFunc(npc.mesh.position.x - Math.cos(npc.angle) * e, npc.mesh.position.z + Math.sin(npc.angle) * e);
       npc.mesh.rotation.x = Math.atan2(hf - hb, e * 2) * 0.5;
+      npc.mesh.rotation.z = Math.atan2(hl - hr, e * 2) * 0.5;
 
       // Remove if too far
       const dx = npc.mesh.position.x - boatPos.x;
@@ -974,7 +998,10 @@ class NPCManager {
         scene.remove(npc.mesh);
         npc.mesh.traverse(child => {
           if (child.geometry) child.geometry.dispose();
-          if (child.material) child.material.dispose();
+          if (child.material) {
+            if (Array.isArray(child.material)) child.material.forEach(m => m.dispose());
+            else child.material.dispose();
+          }
         });
         this.npcs.splice(i, 1);
       }
@@ -1003,59 +1030,135 @@ class NPCManager {
 }
 
 // ============================================================
-//  WAKE EFFECT
+//  WAKE EFFECT (V-shaped wake trail + bow spray)
 // ============================================================
 class WakeEffect {
   constructor() {
-    const count = 600;
-    const geo = new THREE.BufferGeometry();
-    const positions = new Float32Array(count * 3);
-    const alphas = new Float32Array(count);
-    for (let i = 0; i < count; i++) {
-      positions[i * 3] = 0;
-      positions[i * 3 + 1] = 0.15;
-      positions[i * 3 + 2] = 0;
-      alphas[i] = 0;
+    // Stern wake trail
+    const trailCount = 1200;
+    const trailGeo = new THREE.BufferGeometry();
+    const trailPos = new Float32Array(trailCount * 3);
+    const trailSizes = new Float32Array(trailCount);
+    const trailAlphas = new Float32Array(trailCount);
+    for (let i = 0; i < trailCount; i++) {
+      trailPos[i * 3 + 1] = 0.15;
+      trailSizes[i] = 1.0;
+      trailAlphas[i] = 0;
     }
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geo.setAttribute('alpha', new THREE.BufferAttribute(alphas, 1));
+    trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPos, 3));
+    trailGeo.setAttribute('alpha', new THREE.BufferAttribute(trailAlphas, 1));
 
-    const mat = new THREE.PointsMaterial({
-      color: 0xccddee, size: 1.2, transparent: true, opacity: 0.5, depthWrite: false
+    const trailMat = new THREE.PointsMaterial({
+      color: 0xddeeff, size: 1.5, transparent: true, opacity: 0.45,
+      depthWrite: false, blending: THREE.AdditiveBlending
     });
-    this.mesh = new THREE.Points(geo, mat);
-    this.index = 0;
-    this.count = count;
-    scene.add(this.mesh);
+    this.trail = new THREE.Points(trailGeo, trailMat);
+    this.trailIdx = 0;
+    this.trailCount = trailCount;
+    scene.add(this.trail);
+
+    // Bow spray particles
+    const sprayCount = 300;
+    const sprayGeo = new THREE.BufferGeometry();
+    const sprayPos = new Float32Array(sprayCount * 3);
+    const sprayVel = new Float32Array(sprayCount * 3);
+    const sprayLife = new Float32Array(sprayCount);
+    for (let i = 0; i < sprayCount; i++) {
+      sprayPos[i * 3 + 1] = -100; // hidden
+      sprayLife[i] = 0;
+    }
+    sprayGeo.setAttribute('position', new THREE.BufferAttribute(sprayPos, 3));
+    this.sprayVel = sprayVel;
+    this.sprayLife = sprayLife;
+
+    const sprayMat = new THREE.PointsMaterial({
+      color: 0xffffff, size: 0.6, transparent: true, opacity: 0.7,
+      depthWrite: false, blending: THREE.AdditiveBlending
+    });
+    this.spray = new THREE.Points(sprayGeo, sprayMat);
+    this.sprayIdx = 0;
+    this.sprayCount = sprayCount;
+    scene.add(this.spray);
   }
 
-  emit(pos, speed) {
-    if (Math.abs(speed) < 0.5) return;
-    const p = this.mesh.geometry.attributes.position;
-    const a = this.mesh.geometry.attributes.alpha;
+  emit(sternPos, bowPos, heading, speed) {
+    const absSpeed = Math.abs(speed);
+    if (absSpeed < 0.5) return;
 
-    // Emit a few particles at the stern
-    for (let j = 0; j < 3; j++) {
-      const i = this.index;
+    const p = this.trail.geometry.attributes.position;
+    const a = this.trail.geometry.attributes.alpha;
+
+    // V-shaped stern wake: emit particles on both sides
+    const spreadAngle = 0.4;
+    const emitCount = Math.min(6, Math.floor(absSpeed * 0.5));
+    for (let j = 0; j < emitCount; j++) {
+      const side = j % 2 === 0 ? 1 : -1;
+      const spread = (j / emitCount) * absSpeed * 0.3;
+      const perpX = Math.cos(heading) * side;
+      const perpZ = -Math.sin(heading) * side;
+      const i = this.trailIdx;
       p.setXYZ(i,
-        pos.x + (Math.random() - 0.5) * 2,
-        0.2,
-        pos.z + (Math.random() - 0.5) * 2
+        sternPos.x + perpX * spread + (Math.random() - 0.5) * 0.8,
+        0.18 + Math.random() * 0.1,
+        sternPos.z + perpZ * spread + (Math.random() - 0.5) * 0.8
       );
-      a.setX(i, 1.0);
-      this.index = (this.index + 1) % this.count;
+      a.setX(i, 0.8 + Math.random() * 0.2);
+      this.trailIdx = (this.trailIdx + 1) % this.trailCount;
     }
     p.needsUpdate = true;
     a.needsUpdate = true;
+
+    // Bow spray when going fast
+    if (absSpeed > 4) {
+      const sp = this.spray.geometry.attributes.position;
+      const sv = this.sprayVel;
+      const sl = this.sprayLife;
+      const sprayEmit = Math.min(4, Math.floor((absSpeed - 4) * 0.6));
+      for (let j = 0; j < sprayEmit; j++) {
+        const i = this.sprayIdx;
+        const side = (Math.random() - 0.5) * 2;
+        sp.setXYZ(i,
+          bowPos.x + Math.cos(heading) * side * 1.2,
+          bowPos.y + 0.5,
+          bowPos.z - Math.sin(heading) * side * 1.2
+        );
+        sv[i * 3] = (Math.random() - 0.5) * 3 + Math.cos(heading) * side * 2;
+        sv[i * 3 + 1] = 2 + Math.random() * 3;
+        sv[i * 3 + 2] = (Math.random() - 0.5) * 3 - Math.sin(heading) * side * 2;
+        sl[i] = 1.0;
+        this.sprayIdx = (this.sprayIdx + 1) % this.sprayCount;
+      }
+      sp.needsUpdate = true;
+    }
   }
 
   update(dt) {
-    const a = this.mesh.geometry.attributes.alpha;
-    for (let i = 0; i < this.count; i++) {
+    // Fade trail
+    const a = this.trail.geometry.attributes.alpha;
+    for (let i = 0; i < this.trailCount; i++) {
       const v = a.getX(i);
-      if (v > 0) a.setX(i, Math.max(0, v - dt * 0.3));
+      if (v > 0) a.setX(i, Math.max(0, v - dt * 0.25));
     }
     a.needsUpdate = true;
+
+    // Animate spray particles (gravity + fade)
+    const sp = this.spray.geometry.attributes.position;
+    const sv = this.sprayVel;
+    const sl = this.sprayLife;
+    for (let i = 0; i < this.sprayCount; i++) {
+      if (sl[i] > 0) {
+        sp.setX(i, sp.getX(i) + sv[i * 3] * dt);
+        sv[i * 3 + 1] -= 9.8 * dt; // gravity
+        sp.setY(i, sp.getY(i) + sv[i * 3 + 1] * dt);
+        sp.setZ(i, sp.getZ(i) + sv[i * 3 + 2] * dt);
+        sl[i] -= dt * 1.5;
+        if (sl[i] <= 0 || sp.getY(i) < 0) {
+          sp.setY(i, -100); // hide
+          sl[i] = 0;
+        }
+      }
+    }
+    sp.needsUpdate = true;
   }
 }
 
@@ -1244,11 +1347,17 @@ function getWaveHeight(x, z) {
 // ============================================================
 function updateHUD(boat, weather) {
   const speedEl = document.getElementById('hud-speed');
+  const headingEl = document.getElementById('hud-heading');
   const coordsEl = document.getElementById('hud-coords');
   const weatherEl = document.getElementById('hud-weather-text');
   const windEl = document.getElementById('hud-wind');
 
   speedEl.textContent = `${boat.getSpeedKnots().toFixed(1)} kn`;
+
+  // Heading in degrees (0-360, clockwise from N)
+  let hdg = THREE.MathUtils.radToDeg(boat.heading) % 360;
+  if (hdg < 0) hdg += 360;
+  headingEl.textContent = `${String(Math.round(hdg)).padStart(3, '0')}°`;
 
   // Convert position to pseudo lat/lon
   const lat = (boat.position.z * 0.001).toFixed(3);
@@ -1297,10 +1406,22 @@ function animate() {
 
   // Update systems
   boat.update(dt, getWaveHeight);
+
+  // Island collision response
+  const collision = world.checkCollision(boat.position);
+  if (collision) {
+    boat.position.x += collision.nx * collision.penetration * 1.1;
+    boat.position.z += collision.nz * collision.penetration * 1.1;
+    boat.speed *= 0.5; // lose speed on impact
+    boat.group.position.copy(boat.position);
+  }
+
   world.update(boat.position);
   weather.update(dt, boat.position);
   npcManager.update(dt, boat.position, getWaveHeight);
-  wake.emit(boat.group.localToWorld(boat.wakePos.clone()), boat.speed);
+  const sternWorld = boat.group.localToWorld(boat.wakePos.clone());
+  const bowWorld = boat.group.localToWorld(new THREE.Vector3(0, 0.3, 4));
+  wake.emit(sternWorld, bowWorld, boat.heading, boat.speed);
   wake.update(dt);
   camCtrl.update(dt, input);
 
