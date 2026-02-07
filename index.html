@@ -1,0 +1,1337 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Esplorazione Marittima - Simulazione 3D Procedurale</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { overflow: hidden; background: #000; font-family: 'Courier New', monospace; }
+  canvas { display: block; }
+
+  #hud {
+    position: fixed; top: 0; left: 0; right: 0;
+    pointer-events: none; z-index: 10;
+    display: flex; justify-content: space-between; padding: 16px 24px;
+  }
+  .hud-panel {
+    background: rgba(0, 20, 40, 0.7);
+    border: 1px solid rgba(100, 180, 255, 0.3);
+    border-radius: 6px; padding: 12px 18px;
+    color: #b0d8ff; font-size: 13px; line-height: 1.7;
+    backdrop-filter: blur(4px);
+    text-shadow: 0 0 6px rgba(100, 180, 255, 0.3);
+  }
+  .hud-panel .label { color: #5a9fcf; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; }
+  .hud-panel .value { color: #e0f0ff; font-weight: bold; font-size: 15px; }
+
+  #controls-hint {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    background: rgba(0, 20, 40, 0.7); border: 1px solid rgba(100, 180, 255, 0.2);
+    border-radius: 6px; padding: 8px 20px; color: #7ab8e0; font-size: 12px;
+    pointer-events: none; z-index: 10; backdrop-filter: blur(4px);
+    transition: opacity 1.5s; opacity: 1;
+  }
+
+  #compass {
+    position: fixed; bottom: 20px; right: 24px;
+    width: 70px; height: 70px; pointer-events: none; z-index: 10;
+  }
+  #compass canvas { width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+
+<div id="hud">
+  <div class="hud-panel" id="hud-nav">
+    <div><span class="label">Velocit&agrave;</span><br><span class="value" id="hud-speed">0.0 kn</span></div>
+    <div style="margin-top:6px"><span class="label">Coordinate</span><br><span class="value" id="hud-coords">0.00&deg;N 0.00&deg;E</span></div>
+  </div>
+  <div class="hud-panel" id="hud-weather">
+    <div><span class="label">Meteo</span><br><span class="value" id="hud-weather-text">Sereno</span></div>
+    <div style="margin-top:6px"><span class="label">Vento</span><br><span class="value" id="hud-wind">-- kn</span></div>
+  </div>
+</div>
+
+<div id="controls-hint">W/S &mdash; Accelera/Frena &nbsp;&bull;&nbsp; A/D &mdash; Timone &nbsp;&bull;&nbsp; Mouse &mdash; Visuale</div>
+
+<div id="compass"><canvas id="compass-canvas" width="140" height="140"></canvas></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.163.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.163.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ============================================================
+//  PERLIN NOISE (classic 2D, self-contained)
+// ============================================================
+class PerlinNoise {
+  constructor(seed = 0) {
+    this.grad3 = [
+      [1,1,0],[-1,1,0],[1,-1,0],[-1,-1,0],
+      [1,0,1],[-1,0,1],[1,0,-1],[-1,0,-1],
+      [0,1,1],[0,-1,1],[0,1,-1],[0,-1,-1]
+    ];
+    this.perm = new Uint8Array(512);
+    const p = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) p[i] = i;
+    // Seeded shuffle
+    let s = seed;
+    const rng = () => { s = (s * 16807 + 0) % 2147483647; return (s - 1) / 2147483646; };
+    for (let i = 255; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [p[i], p[j]] = [p[j], p[i]];
+    }
+    for (let i = 0; i < 512; i++) this.perm[i] = p[i & 255];
+  }
+
+  dot2(g, x, y) { return g[0] * x + g[1] * y; }
+
+  noise2D(x, y) {
+    const F2 = 0.5 * (Math.sqrt(3) - 1);
+    const G2 = (3 - Math.sqrt(3)) / 6;
+    const s = (x + y) * F2;
+    const i = Math.floor(x + s);
+    const j = Math.floor(y + s);
+    const t = (i + j) * G2;
+    const X0 = i - t, Y0 = j - t;
+    const x0 = x - X0, y0 = y - Y0;
+    const i1 = x0 > y0 ? 1 : 0;
+    const j1 = x0 > y0 ? 0 : 1;
+    const x1 = x0 - i1 + G2, y1 = y0 - j1 + G2;
+    const x2 = x0 - 1 + 2 * G2, y2 = y0 - 1 + 2 * G2;
+    const ii = i & 255, jj = j & 255;
+    const gi0 = this.perm[ii + this.perm[jj]] % 12;
+    const gi1 = this.perm[ii + i1 + this.perm[jj + j1]] % 12;
+    const gi2 = this.perm[ii + 1 + this.perm[jj + 1]] % 12;
+    let n0 = 0, n1 = 0, n2 = 0;
+    let t0 = 0.5 - x0 * x0 - y0 * y0;
+    if (t0 >= 0) { t0 *= t0; n0 = t0 * t0 * this.dot2(this.grad3[gi0], x0, y0); }
+    let t1 = 0.5 - x1 * x1 - y1 * y1;
+    if (t1 >= 0) { t1 *= t1; n1 = t1 * t1 * this.dot2(this.grad3[gi1], x1, y1); }
+    let t2 = 0.5 - x2 * x2 - y2 * y2;
+    if (t2 >= 0) { t2 *= t2; n2 = t2 * t2 * this.dot2(this.grad3[gi2], x2, y2); }
+    return 70 * (n0 + n1 + n2);
+  }
+
+  fbm(x, y, octaves = 4, lacunarity = 2, gain = 0.5) {
+    let sum = 0, amp = 1, freq = 1, maxAmp = 0;
+    for (let i = 0; i < octaves; i++) {
+      sum += this.noise2D(x * freq, y * freq) * amp;
+      maxAmp += amp;
+      amp *= gain;
+      freq *= lacunarity;
+    }
+    return sum / maxAmp;
+  }
+}
+
+const noise = new PerlinNoise(42);
+
+// ============================================================
+//  SCENE SETUP
+// ============================================================
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x87ceeb, 0.0008);
+
+const camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.5, 2000);
+camera.position.set(0, 8, 18);
+
+const clock = new THREE.Clock();
+
+// ============================================================
+//  LIGHTING
+// ============================================================
+const ambientLight = new THREE.AmbientLight(0x6090b0, 0.6);
+scene.add(ambientLight);
+
+const sunLight = new THREE.DirectionalLight(0xffeedd, 1.5);
+sunLight.position.set(100, 80, 50);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(2048, 2048);
+sunLight.shadow.camera.near = 1;
+sunLight.shadow.camera.far = 300;
+sunLight.shadow.camera.left = -60;
+sunLight.shadow.camera.right = 60;
+sunLight.shadow.camera.top = 60;
+sunLight.shadow.camera.bottom = -60;
+scene.add(sunLight);
+scene.add(sunLight.target);
+
+const hemiLight = new THREE.HemisphereLight(0x87ceeb, 0x3a6b4f, 0.3);
+scene.add(hemiLight);
+
+// ============================================================
+//  SKY DOME
+// ============================================================
+const skyGeo = new THREE.SphereGeometry(900, 32, 16);
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  uniforms: {
+    uTopColor: { value: new THREE.Color(0x0055aa) },
+    uBottomColor: { value: new THREE.Color(0x87ceeb) },
+    uHorizonColor: { value: new THREE.Color(0xddeeff) },
+    uSunDir: { value: new THREE.Vector3(0.5, 0.4, 0.3).normalize() },
+    uWeatherMix: { value: 0 },
+    uOvercastColor: { value: new THREE.Color(0x667788) }
+  },
+  vertexShader: `
+    varying vec3 vWorldPos;
+    void main() {
+      vWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uTopColor, uBottomColor, uHorizonColor, uOvercastColor, uSunDir;
+    uniform float uWeatherMix;
+    varying vec3 vWorldPos;
+    void main() {
+      vec3 dir = normalize(vWorldPos);
+      float h = dir.y * 0.5 + 0.5;
+      vec3 sky = mix(uHorizonColor, uBottomColor, smoothstep(0.4, 0.55, h));
+      sky = mix(sky, uTopColor, smoothstep(0.55, 1.0, h));
+      float sun = pow(max(dot(dir, uSunDir), 0.0), 128.0);
+      sky += vec3(1.0, 0.95, 0.8) * sun * 2.0;
+      sky = mix(sky, uOvercastColor, uWeatherMix);
+      gl_FragColor = vec4(sky, 1.0);
+    }
+  `
+});
+scene.add(new THREE.Mesh(skyGeo, skyMat));
+
+// ============================================================
+//  WATER SHADER
+// ============================================================
+const waterUniforms = {
+  uTime: { value: 0 },
+  uSunDir: { value: sunLight.position.clone().normalize() },
+  uSunColor: { value: new THREE.Color(0xffeedd) },
+  uWaterColor: { value: new THREE.Color(0x006994) },
+  uWaterDeep: { value: new THREE.Color(0x001830) },
+  uFogColor: { value: new THREE.Color(0x87ceeb) },
+  uFogDensity: { value: 0.0008 },
+  uCameraPos: { value: new THREE.Vector3() },
+  uWeatherMix: { value: 0 }
+};
+
+const waterMat = new THREE.ShaderMaterial({
+  uniforms: waterUniforms,
+  vertexShader: `
+    uniform float uTime;
+    varying vec3 vWorldPos;
+    varying vec3 vNormal;
+    varying float vFogDepth;
+
+    // Gerstner-like wave helper
+    vec3 gerstnerWave(vec3 p, vec2 dir, float steepness, float wavelength, float t) {
+      float k = 6.28318 / wavelength;
+      float c = sqrt(9.81 / k);
+      float f = k * (dot(dir, p.xz) - c * t);
+      float a = steepness / k;
+      return vec3(dir.x * a * cos(f), a * sin(f), dir.y * a * cos(f));
+    }
+
+    void main() {
+      vec3 p = position;
+      // Multiple wave layers
+      p += gerstnerWave(position, normalize(vec2(1.0, 0.6)), 0.15, 30.0, uTime);
+      p += gerstnerWave(position, normalize(vec2(-0.4, 1.0)), 0.12, 20.0, uTime * 1.1);
+      p += gerstnerWave(position, normalize(vec2(0.7, -0.3)), 0.08, 12.0, uTime * 0.9);
+      p += gerstnerWave(position, normalize(vec2(-0.2, -0.8)), 0.05, 8.0, uTime * 1.3);
+
+      // Compute normal via finite differences
+      float e = 0.5;
+      vec3 px1 = position + vec3(e, 0, 0);
+      px1 += gerstnerWave(px1, normalize(vec2(1.0, 0.6)), 0.15, 30.0, uTime);
+      px1 += gerstnerWave(px1, normalize(vec2(-0.4, 1.0)), 0.12, 20.0, uTime * 1.1);
+      px1 += gerstnerWave(px1, normalize(vec2(0.7, -0.3)), 0.08, 12.0, uTime * 0.9);
+      vec3 px2 = position + vec3(0, 0, e);
+      px2 += gerstnerWave(px2, normalize(vec2(1.0, 0.6)), 0.15, 30.0, uTime);
+      px2 += gerstnerWave(px2, normalize(vec2(-0.4, 1.0)), 0.12, 20.0, uTime * 1.1);
+      px2 += gerstnerWave(px2, normalize(vec2(0.7, -0.3)), 0.08, 12.0, uTime * 0.9);
+
+      vNormal = normalize(cross(px2 - p, px1 - p));
+      vWorldPos = (modelMatrix * vec4(p, 1.0)).xyz;
+
+      vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
+      vFogDepth = -mvPos.z;
+      gl_Position = projectionMatrix * mvPos;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uSunDir, uSunColor, uWaterColor, uWaterDeep, uFogColor, uCameraPos;
+    uniform float uTime, uFogDensity, uWeatherMix;
+    varying vec3 vWorldPos, vNormal;
+    varying float vFogDepth;
+
+    void main() {
+      vec3 N = normalize(vNormal);
+      vec3 V = normalize(uCameraPos - vWorldPos);
+      vec3 L = normalize(uSunDir);
+      vec3 H = normalize(L + V);
+
+      // Fresnel
+      float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
+      fresnel = mix(0.02, 1.0, fresnel);
+
+      // Diffuse
+      float NdotL = max(dot(N, L), 0.0);
+
+      // Specular (Blinn-Phong)
+      float spec = pow(max(dot(N, H), 0.0), 256.0);
+
+      // Subsurface scattering approximation
+      float sss = pow(max(dot(V, -L + N * 0.3), 0.0), 3.0) * 0.3;
+
+      // Color mixing
+      vec3 deepColor = mix(uWaterDeep, uWaterDeep * 1.3, uWeatherMix);
+      vec3 surfColor = mix(uWaterColor, uWaterColor * 0.6, uWeatherMix);
+      vec3 waterCol = mix(deepColor, surfColor, NdotL * 0.5 + 0.5);
+      waterCol += sss * vec3(0.0, 0.4, 0.3);
+
+      // Reflection approximation
+      vec3 skyRef = mix(uFogColor, vec3(0.4, 0.45, 0.5), uWeatherMix);
+      vec3 col = mix(waterCol, skyRef, fresnel);
+
+      // Sun specular
+      col += uSunColor * spec * (1.0 - uWeatherMix * 0.8) * 2.0;
+
+      // Diffuse contribution
+      col += waterCol * NdotL * 0.2;
+
+      // Fog
+      float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
+      vec3 fogCol = mix(uFogColor, vec3(0.4, 0.45, 0.5), uWeatherMix);
+      col = mix(col, fogCol, fogFactor);
+
+      gl_FragColor = vec4(col, 0.92);
+    }
+  `,
+  transparent: true,
+  side: THREE.DoubleSide
+});
+
+const WATER_TILE_SIZE = 400;
+const WATER_SEGMENTS = 200;
+const waterGeo = new THREE.PlaneGeometry(WATER_TILE_SIZE, WATER_TILE_SIZE, WATER_SEGMENTS, WATER_SEGMENTS);
+waterGeo.rotateX(-Math.PI / 2);
+const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+waterMesh.receiveShadow = true;
+scene.add(waterMesh);
+
+// ============================================================
+//  BOAT CLASS
+// ============================================================
+class Boat {
+  constructor() {
+    this.group = new THREE.Group();
+    this.speed = 0;           // current speed in units/sec
+    this.maxSpeed = 20;
+    this.throttle = 0;        // -1 to 1
+    this.heading = 0;         // radians
+    this.rudder = 0;          // -1 to 1
+    this.pitch = 0;
+    this.roll = 0;
+    this.pitchVel = 0;
+    this.rollVel = 0;
+    this.position = new THREE.Vector3(0, 0, 0);
+    this.velocity = new THREE.Vector3();
+    this.buildMesh();
+    scene.add(this.group);
+  }
+
+  buildMesh() {
+    // Hull
+    const hullShape = new THREE.Shape();
+    hullShape.moveTo(0, -3.5);
+    hullShape.quadraticCurveTo(1.8, -3.2, 2.0, -1.0);
+    hullShape.lineTo(2.0, 0);
+    hullShape.lineTo(-2.0, 0);
+    hullShape.lineTo(-2.0, -1.0);
+    hullShape.quadraticCurveTo(-1.8, -3.2, 0, -3.5);
+
+    const hullGeo = new THREE.ExtrudeGeometry(hullShape, { depth: 8, bevelEnabled: true, bevelThickness: 0.3, bevelSize: 0.2, bevelSegments: 3 });
+    hullGeo.translate(0, 0, -4);
+    hullGeo.rotateX(-Math.PI / 2);
+    const hullMat = new THREE.MeshStandardMaterial({ color: 0xcc4422, roughness: 0.6, metalness: 0.1 });
+    const hull = new THREE.Mesh(hullGeo, hullMat);
+    hull.castShadow = true;
+    this.group.add(hull);
+
+    // Deck
+    const deckGeo = new THREE.BoxGeometry(3.6, 0.3, 7.0);
+    deckGeo.translate(0, 0, 0);
+    const deckMat = new THREE.MeshStandardMaterial({ color: 0xdeb887, roughness: 0.8 });
+    const deck = new THREE.Mesh(deckGeo, deckMat);
+    deck.position.y = 0.15;
+    deck.castShadow = true;
+    this.group.add(deck);
+
+    // Cabin
+    const cabinGeo = new THREE.BoxGeometry(2.4, 1.8, 2.8);
+    const cabinMat = new THREE.MeshStandardMaterial({ color: 0xf5f5dc, roughness: 0.5 });
+    const cabin = new THREE.Mesh(cabinGeo, cabinMat);
+    cabin.position.set(0, 1.1, -0.5);
+    cabin.castShadow = true;
+    this.group.add(cabin);
+
+    // Cabin roof
+    const roofGeo = new THREE.BoxGeometry(2.8, 0.2, 3.2);
+    const roofMat = new THREE.MeshStandardMaterial({ color: 0x8899aa, roughness: 0.3, metalness: 0.4 });
+    const roof = new THREE.Mesh(roofGeo, roofMat);
+    roof.position.set(0, 2.1, -0.5);
+    this.group.add(roof);
+
+    // Mast
+    const mastGeo = new THREE.CylinderGeometry(0.08, 0.1, 7, 8);
+    const mastMat = new THREE.MeshStandardMaterial({ color: 0xddddcc, roughness: 0.5 });
+    const mast = new THREE.Mesh(mastGeo, mastMat);
+    mast.position.set(0, 3.5, 1.2);
+    mast.castShadow = true;
+    this.group.add(mast);
+
+    // Sail
+    const sailShape = new THREE.Shape();
+    sailShape.moveTo(0, 0);
+    sailShape.lineTo(0, 5);
+    sailShape.quadraticCurveTo(2.5, 3.5, 3.0, 1.0);
+    sailShape.lineTo(0, 0);
+    const sailGeo = new THREE.ShapeGeometry(sailShape);
+    const sailMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, side: THREE.DoubleSide });
+    const sail = new THREE.Mesh(sailGeo, sailMat);
+    sail.position.set(0.1, 1.0, 1.2);
+    sail.rotation.y = Math.PI / 2;
+    sail.castShadow = true;
+    this.group.add(sail);
+    this.sail = sail;
+
+    // Flag at top of mast
+    const flagGeo = new THREE.PlaneGeometry(1.0, 0.5);
+    const flagMat = new THREE.MeshStandardMaterial({ color: 0x2255aa, side: THREE.DoubleSide });
+    const flag = new THREE.Mesh(flagGeo, flagMat);
+    flag.position.set(0.6, 7.0, 1.2);
+    this.group.add(flag);
+    this.flag = flag;
+
+    // Wake emitter reference position
+    this.wakePos = new THREE.Vector3(0, 0.1, -4);
+  }
+
+  update(dt, waveFunc) {
+    // Throttle -> acceleration
+    const dragCoeff = 0.02;
+    const accel = this.throttle * 8.0;
+    const drag = -this.speed * Math.abs(this.speed) * dragCoeff;
+    this.speed += (accel + drag) * dt;
+    this.speed = THREE.MathUtils.clamp(this.speed, -this.maxSpeed * 0.3, this.maxSpeed);
+
+    // Turning: turn rate depends on speed (can't turn when stationary)
+    const turnRate = this.rudder * 1.2 * Math.min(Math.abs(this.speed) / 5, 1.0);
+    this.heading += turnRate * dt;
+
+    // Velocity
+    this.velocity.set(
+      Math.sin(this.heading) * this.speed,
+      0,
+      Math.cos(this.heading) * this.speed
+    );
+    this.position.add(this.velocity.clone().multiplyScalar(dt));
+
+    // Wave height at boat position
+    const waveH = waveFunc(this.position.x, this.position.z);
+    this.position.y = waveH;
+
+    // Pitch and roll from wave surface
+    const probeDist = 2.0;
+    const hFront = waveFunc(
+      this.position.x + Math.sin(this.heading) * probeDist,
+      this.position.z + Math.cos(this.heading) * probeDist
+    );
+    const hBack = waveFunc(
+      this.position.x - Math.sin(this.heading) * probeDist,
+      this.position.z - Math.cos(this.heading) * probeDist
+    );
+    const hLeft = waveFunc(
+      this.position.x + Math.cos(this.heading) * probeDist,
+      this.position.z - Math.sin(this.heading) * probeDist
+    );
+    const hRight = waveFunc(
+      this.position.x - Math.cos(this.heading) * probeDist,
+      this.position.z + Math.sin(this.heading) * probeDist
+    );
+
+    const targetPitch = Math.atan2(hFront - hBack, probeDist * 2);
+    const targetRoll = Math.atan2(hLeft - hRight, probeDist * 2);
+
+    // Additional roll from turning
+    const turnRoll = -turnRate * this.speed * 0.015;
+
+    // Spring-damper for smooth transitions
+    const springK = 4.0, dampK = 2.0;
+    this.pitchVel += (targetPitch - this.pitch) * springK * dt - this.pitchVel * dampK * dt;
+    this.rollVel += ((targetRoll + turnRoll) - this.roll) * springK * dt - this.rollVel * dampK * dt;
+    this.pitch += this.pitchVel * dt;
+    this.roll += this.rollVel * dt;
+
+    // Apply transforms
+    this.group.position.copy(this.position);
+    this.group.rotation.set(0, 0, 0);
+    this.group.rotateY(this.heading);
+    this.group.rotateX(this.pitch);
+    this.group.rotateZ(this.roll);
+
+    // Animate sail bulge based on speed
+    if (this.sail) {
+      this.sail.rotation.y = Math.PI / 2 + Math.sin(clock.getElapsedTime() * 0.5) * 0.05;
+    }
+    // Animate flag
+    if (this.flag) {
+      this.flag.rotation.y = Math.sin(clock.getElapsedTime() * 3) * 0.3;
+    }
+  }
+
+  getSpeedKnots() {
+    return Math.abs(this.speed) * 1.944; // m/s to knots (approx scale)
+  }
+}
+
+// ============================================================
+//  WORLD (Procedural Island Generation)
+// ============================================================
+class World {
+  constructor() {
+    this.islands = new Map();    // key: "cx,cz" -> island group
+    this.chunkSize = 120;
+    this.viewRadius = 3;         // chunks around boat
+    this.islandNoise = new PerlinNoise(1337);
+    this.detailNoise = new PerlinNoise(7890);
+  }
+
+  getChunkKey(cx, cz) { return `${cx},${cz}`; }
+
+  update(boatPos) {
+    const bcx = Math.floor(boatPos.x / this.chunkSize);
+    const bcz = Math.floor(boatPos.z / this.chunkSize);
+
+    const activeKeys = new Set();
+
+    for (let dx = -this.viewRadius; dx <= this.viewRadius; dx++) {
+      for (let dz = -this.viewRadius; dz <= this.viewRadius; dz++) {
+        const cx = bcx + dx;
+        const cz = bcz + dz;
+        const key = this.getChunkKey(cx, cz);
+        activeKeys.add(key);
+
+        if (!this.islands.has(key)) {
+          this.trySpawnIsland(cx, cz, key);
+        }
+      }
+    }
+
+    // Remove far-away islands
+    for (const [key, island] of this.islands) {
+      if (!activeKeys.has(key)) {
+        scene.remove(island);
+        island.traverse(child => {
+          if (child.geometry) child.geometry.dispose();
+          if (child.material) {
+            if (Array.isArray(child.material)) child.material.forEach(m => m.dispose());
+            else child.material.dispose();
+          }
+        });
+        this.islands.delete(key);
+      }
+    }
+  }
+
+  trySpawnIsland(cx, cz, key) {
+    // Use noise to decide if this chunk has an island
+    const n = this.islandNoise.noise2D(cx * 0.15, cz * 0.15);
+    if (n < 0.25) {
+      this.islands.set(key, null); // mark as checked but empty
+      return;
+    }
+
+    const group = new THREE.Group();
+    const worldX = cx * this.chunkSize + this.chunkSize / 2;
+    const worldZ = cz * this.chunkSize + this.chunkSize / 2;
+
+    // Offset within chunk (deterministic)
+    const offX = this.islandNoise.noise2D(cx * 3.7, cz * 2.3) * this.chunkSize * 0.3;
+    const offZ = this.islandNoise.noise2D(cx * 2.1, cz * 4.1) * this.chunkSize * 0.3;
+
+    group.position.set(worldX + offX, 0, worldZ + offZ);
+
+    // Island size
+    const size = 8 + Math.abs(this.islandNoise.noise2D(cx * 5.0, cz * 5.0)) * 20;
+    const height = 3 + Math.abs(this.detailNoise.noise2D(cx * 4.0, cz * 4.0)) * 12;
+
+    // Terrain mesh using displacement
+    const segments = 24;
+    const terrainGeo = new THREE.PlaneGeometry(size * 2, size * 2, segments, segments);
+    terrainGeo.rotateX(-Math.PI / 2);
+    const posAttr = terrainGeo.attributes.position;
+
+    for (let i = 0; i < posAttr.count; i++) {
+      const x = posAttr.getX(i);
+      const z = posAttr.getZ(i);
+      const dist = Math.sqrt(x * x + z * z) / size;
+      const falloff = Math.max(0, 1 - dist * dist);
+
+      const detail = this.detailNoise.fbm(
+        (worldX + offX + x) * 0.05,
+        (worldZ + offZ + z) * 0.05,
+        4
+      ) * 0.5 + 0.5;
+
+      const h = falloff * falloff * height * detail;
+      posAttr.setY(i, h);
+    }
+    terrainGeo.computeVertexNormals();
+
+    // Color by height
+    const colors = new Float32Array(posAttr.count * 3);
+    const sandColor = new THREE.Color(0xe8d68c);
+    const grassColor = new THREE.Color(0x4a7a3a);
+    const rockColor = new THREE.Color(0x7a7a6a);
+    const snowColor = new THREE.Color(0xeeeeee);
+
+    for (let i = 0; i < posAttr.count; i++) {
+      const y = posAttr.getY(i);
+      const t = y / height;
+      let c = new THREE.Color();
+      if (t < 0.1) c.copy(sandColor);
+      else if (t < 0.45) c.lerpColors(sandColor, grassColor, (t - 0.1) / 0.35);
+      else if (t < 0.75) c.lerpColors(grassColor, rockColor, (t - 0.45) / 0.3);
+      else c.lerpColors(rockColor, snowColor, (t - 0.75) / 0.25);
+      colors[i * 3] = c.r;
+      colors[i * 3 + 1] = c.g;
+      colors[i * 3 + 2] = c.b;
+    }
+    terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+    const terrainMat = new THREE.MeshStandardMaterial({
+      vertexColors: true, roughness: 0.85, metalness: 0.05
+    });
+    const terrain = new THREE.Mesh(terrainGeo, terrainMat);
+    terrain.castShadow = true;
+    terrain.receiveShadow = true;
+    group.add(terrain);
+
+    // Trees
+    const treeCount = Math.floor(3 + Math.abs(this.detailNoise.noise2D(cx * 10, cz * 10)) * 10);
+    for (let t = 0; t < treeCount; t++) {
+      const angle = this.detailNoise.noise2D(cx + t * 7.3, cz + t * 3.1) * Math.PI * 2;
+      const radius = (0.2 + Math.abs(this.detailNoise.noise2D(cx + t * 2.1, cz + t * 5.7)) * 0.5) * size;
+      const tx = Math.cos(angle) * radius;
+      const tz = Math.sin(angle) * radius;
+      const dist = Math.sqrt(tx * tx + tz * tz) / size;
+      const falloff = Math.max(0, 1 - dist * dist);
+      const detail = this.detailNoise.fbm((worldX + offX + tx) * 0.05, (worldZ + offZ + tz) * 0.05, 4) * 0.5 + 0.5;
+      const ty = falloff * falloff * height * detail;
+
+      if (ty > height * 0.15 && ty < height * 0.65) {
+        const tree = this.createTree();
+        tree.position.set(tx, ty, tz);
+        const s = 0.6 + Math.random() * 0.6;
+        tree.scale.setScalar(s);
+        group.add(tree);
+      }
+    }
+
+    scene.add(group);
+    this.islands.set(key, group);
+  }
+
+  createTree() {
+    const g = new THREE.Group();
+
+    // Trunk
+    const trunkGeo = new THREE.CylinderGeometry(0.15, 0.25, 2.0, 6);
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x6b4226, roughness: 0.9 });
+    const trunk = new THREE.Mesh(trunkGeo, trunkMat);
+    trunk.position.y = 1.0;
+    trunk.castShadow = true;
+    g.add(trunk);
+
+    // Foliage layers (palm-like cones)
+    const foliageMat = new THREE.MeshStandardMaterial({ color: 0x2d7a2d, roughness: 0.8 });
+    const sizes = [1.8, 1.4, 0.9];
+    const ys = [2.2, 2.8, 3.3];
+    for (let i = 0; i < 3; i++) {
+      const fGeo = new THREE.ConeGeometry(sizes[i], 1.0, 7);
+      const foliage = new THREE.Mesh(fGeo, foliageMat);
+      foliage.position.y = ys[i];
+      foliage.castShadow = true;
+      g.add(foliage);
+    }
+
+    return g;
+  }
+
+  // Check collision with islands (approximate)
+  checkCollision(pos) {
+    for (const [, island] of this.islands) {
+      if (!island) continue;
+      const dx = pos.x - island.position.x;
+      const dz = pos.z - island.position.z;
+      const dist = Math.sqrt(dx * dx + dz * dz);
+      if (dist < 8) return true; // collision radius
+    }
+    return false;
+  }
+}
+
+// ============================================================
+//  WEATHER SYSTEM
+// ============================================================
+class WeatherSystem {
+  constructor() {
+    this.conditions = ['clear', 'cloudy', 'rain', 'storm', 'snow', 'fog'];
+    this.current = 'clear';
+    this.target = 'clear';
+    this.transition = 0; // 0-1
+    this.transitionSpeed = 0.3; // per second
+    this.timer = 0;
+    this.interval = 60; // seconds between weather changes
+    this.windSpeed = 5;
+    this.targetWindSpeed = 5;
+
+    // Rain particles
+    this.rainGeo = new THREE.BufferGeometry();
+    const rainCount = 8000;
+    const rainPositions = new Float32Array(rainCount * 3);
+    const rainVelocities = new Float32Array(rainCount);
+    for (let i = 0; i < rainCount; i++) {
+      rainPositions[i * 3] = (Math.random() - 0.5) * 200;
+      rainPositions[i * 3 + 1] = Math.random() * 80;
+      rainPositions[i * 3 + 2] = (Math.random() - 0.5) * 200;
+      rainVelocities[i] = 0.5 + Math.random() * 0.5;
+    }
+    this.rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPositions, 3));
+    this.rainVelocities = rainVelocities;
+
+    const rainMat = new THREE.PointsMaterial({
+      color: 0xaaaacc, size: 0.3, transparent: true, opacity: 0, depthWrite: false
+    });
+    this.rain = new THREE.Points(this.rainGeo, rainMat);
+    scene.add(this.rain);
+
+    // Snow particles
+    this.snowGeo = new THREE.BufferGeometry();
+    const snowCount = 5000;
+    const snowPositions = new Float32Array(snowCount * 3);
+    const snowVelocities = new Float32Array(snowCount * 3);
+    for (let i = 0; i < snowCount; i++) {
+      snowPositions[i * 3] = (Math.random() - 0.5) * 200;
+      snowPositions[i * 3 + 1] = Math.random() * 60;
+      snowPositions[i * 3 + 2] = (Math.random() - 0.5) * 200;
+      snowVelocities[i * 3] = (Math.random() - 0.5) * 0.3;
+      snowVelocities[i * 3 + 1] = 0.2 + Math.random() * 0.3;
+      snowVelocities[i * 3 + 2] = (Math.random() - 0.5) * 0.3;
+    }
+    this.snowGeo.setAttribute('position', new THREE.BufferAttribute(snowPositions, 3));
+    this.snowVelocities = snowVelocities;
+
+    const snowMat = new THREE.PointsMaterial({
+      color: 0xffffff, size: 0.5, transparent: true, opacity: 0, depthWrite: false
+    });
+    this.snow = new THREE.Points(this.snowGeo, snowMat);
+    scene.add(this.snow);
+  }
+
+  switchWeather(condition) {
+    if (this.conditions.includes(condition)) {
+      this.target = condition;
+      this.transition = 0;
+    }
+  }
+
+  getWeatherParams(condition) {
+    const params = {
+      clear:  { fog: 0.0003, ambientColor: 0x6090b0, ambientIntensity: 0.6, sunIntensity: 1.5, skyMix: 0, wind: 5 },
+      cloudy: { fog: 0.0008, ambientColor: 0x708090, ambientIntensity: 0.5, sunIntensity: 0.8, skyMix: 0.4, wind: 8 },
+      rain:   { fog: 0.0018, ambientColor: 0x506070, ambientIntensity: 0.35, sunIntensity: 0.4, skyMix: 0.7, wind: 15 },
+      storm:  { fog: 0.003,  ambientColor: 0x303840, ambientIntensity: 0.2, sunIntensity: 0.15, skyMix: 0.9, wind: 25 },
+      snow:   { fog: 0.002,  ambientColor: 0x8090a0, ambientIntensity: 0.5, sunIntensity: 0.5, skyMix: 0.5, wind: 6 },
+      fog:    { fog: 0.005,  ambientColor: 0x999999, ambientIntensity: 0.4, sunIntensity: 0.3, skyMix: 0.6, wind: 3 }
+    };
+    return params[condition] || params.clear;
+  }
+
+  update(dt, boatPos) {
+    this.timer += dt;
+    if (this.timer >= this.interval) {
+      this.timer = 0;
+      const available = this.conditions.filter(c => c !== this.current);
+      const next = available[Math.floor(Math.random() * available.length)];
+      this.switchWeather(next);
+    }
+
+    // Transition
+    if (this.transition < 1) {
+      this.transition = Math.min(1, this.transition + this.transitionSpeed * dt);
+    }
+    if (this.transition >= 1 && this.current !== this.target) {
+      this.current = this.target;
+    }
+
+    const fromP = this.getWeatherParams(this.current);
+    const toP = this.getWeatherParams(this.target);
+    const t = THREE.MathUtils.smoothstep(this.transition, 0, 1);
+
+    // Interpolate weather params
+    const fogDensity = THREE.MathUtils.lerp(fromP.fog, toP.fog, t);
+    const ambInt = THREE.MathUtils.lerp(fromP.ambientIntensity, toP.ambientIntensity, t);
+    const sunInt = THREE.MathUtils.lerp(fromP.sunIntensity, toP.sunIntensity, t);
+    const skyMix = THREE.MathUtils.lerp(fromP.skyMix, toP.skyMix, t);
+    this.windSpeed = THREE.MathUtils.lerp(fromP.wind, toP.wind, t);
+
+    const ambCol = new THREE.Color(fromP.ambientColor).lerp(new THREE.Color(toP.ambientColor), t);
+
+    scene.fog.density = fogDensity;
+    ambientLight.color.copy(ambCol);
+    ambientLight.intensity = ambInt;
+    sunLight.intensity = sunInt;
+    skyMat.uniforms.uWeatherMix.value = skyMix;
+    waterUniforms.uWeatherMix.value = skyMix;
+    waterUniforms.uFogDensity.value = fogDensity;
+
+    // Particles follow boat
+    this.rain.position.set(boatPos.x, 0, boatPos.z);
+    this.snow.position.set(boatPos.x, 0, boatPos.z);
+
+    // Rain
+    const isRaining = (this.target === 'rain' || this.target === 'storm');
+    const wasRaining = (this.current === 'rain' || this.current === 'storm');
+    const rainOpacity = isRaining ? t : (wasRaining ? 1 - t : 0);
+    this.rain.material.opacity = rainOpacity * 0.6;
+
+    if (rainOpacity > 0) {
+      const rp = this.rainGeo.attributes.position;
+      for (let i = 0; i < rp.count; i++) {
+        let y = rp.getY(i) - this.rainVelocities[i] * dt * 80;
+        if (y < 0) y = 80;
+        rp.setY(i, y);
+        // Wind drift
+        rp.setX(i, rp.getX(i) + dt * this.windSpeed * 0.5);
+        if (rp.getX(i) > 100) rp.setX(i, -100);
+      }
+      rp.needsUpdate = true;
+    }
+
+    // Snow
+    const isSnowing = this.target === 'snow';
+    const wasSnowing = this.current === 'snow';
+    const snowOpacity = isSnowing ? t : (wasSnowing ? 1 - t : 0);
+    this.snow.material.opacity = snowOpacity * 0.8;
+
+    if (snowOpacity > 0) {
+      const sp = this.snowGeo.attributes.position;
+      const sv = this.snowVelocities;
+      for (let i = 0; i < sp.count; i++) {
+        sp.setX(i, sp.getX(i) + sv[i * 3] * dt * 10 + Math.sin(clock.getElapsedTime() + i) * dt * 2);
+        sp.setY(i, sp.getY(i) - sv[i * 3 + 1] * dt * 15);
+        sp.setZ(i, sp.getZ(i) + sv[i * 3 + 2] * dt * 10);
+        if (sp.getY(i) < 0) {
+          sp.setX(i, (Math.random() - 0.5) * 200);
+          sp.setY(i, 60);
+          sp.setZ(i, (Math.random() - 0.5) * 200);
+        }
+      }
+      sp.needsUpdate = true;
+    }
+  }
+
+  getDisplayName() {
+    const names = {
+      clear: 'Sereno', cloudy: 'Nuvoloso', rain: 'Pioggia',
+      storm: 'Tempesta', snow: 'Neve', fog: 'Nebbia'
+    };
+    if (this.transition < 1) {
+      return `${names[this.current]} → ${names[this.target]}`;
+    }
+    return names[this.current] || 'Sereno';
+  }
+}
+
+// ============================================================
+//  NPC BOATS
+// ============================================================
+class NPCManager {
+  constructor() {
+    this.npcs = [];
+    this.spawnRadius = 150;
+    this.maxNPCs = 8;
+    this.spawnTimer = 0;
+    this.spawnInterval = 10;
+  }
+
+  createNPCBoat() {
+    const g = new THREE.Group();
+
+    // Random hull color
+    const colors = [0x884422, 0x336699, 0x558844, 0x996633, 0x664488, 0xbb5533];
+    const hullColor = colors[Math.floor(Math.random() * colors.length)];
+
+    // Hull
+    const hullGeo = new THREE.BoxGeometry(1.6, 1.0, 5.0);
+    hullGeo.translate(0, 0.2, 0);
+    const hullMat = new THREE.MeshStandardMaterial({ color: hullColor, roughness: 0.7 });
+    const hull = new THREE.Mesh(hullGeo, hullMat);
+    hull.castShadow = true;
+    g.add(hull);
+
+    // Bow taper
+    const bowGeo = new THREE.ConeGeometry(0.9, 2.0, 4);
+    bowGeo.rotateX(Math.PI / 2);
+    const bow = new THREE.Mesh(bowGeo, hullMat);
+    bow.position.set(0, 0.2, 3.2);
+    bow.castShadow = true;
+    g.add(bow);
+
+    // Cabin
+    const cabGeo = new THREE.BoxGeometry(1.2, 1.0, 1.5);
+    const cabMat = new THREE.MeshStandardMaterial({ color: 0xddccaa, roughness: 0.6 });
+    const cab = new THREE.Mesh(cabGeo, cabMat);
+    cab.position.set(0, 1.2, -0.5);
+    cab.castShadow = true;
+    g.add(cab);
+
+    // Mast
+    const mastGeo = new THREE.CylinderGeometry(0.05, 0.07, 4, 6);
+    const mastMat = new THREE.MeshStandardMaterial({ color: 0xccccbb });
+    const mast = new THREE.Mesh(mastGeo, mastMat);
+    mast.position.set(0, 2.7, 0.8);
+    g.add(mast);
+
+    // Sail
+    const sailGeo = new THREE.PlaneGeometry(2.5, 3.0);
+    const sailMat = new THREE.MeshStandardMaterial({
+      color: 0xfaf0e6, side: THREE.DoubleSide, roughness: 0.9
+    });
+    const sail = new THREE.Mesh(sailGeo, sailMat);
+    sail.position.set(0.3, 3.0, 0.8);
+    sail.rotation.y = 0.3;
+    g.add(sail);
+
+    return g;
+  }
+
+  update(dt, boatPos, waveFunc) {
+    this.spawnTimer += dt;
+    if (this.spawnTimer >= this.spawnInterval && this.npcs.length < this.maxNPCs) {
+      this.spawnTimer = 0;
+      this.spawnNPC(boatPos);
+    }
+
+    // Update existing NPCs
+    for (let i = this.npcs.length - 1; i >= 0; i--) {
+      const npc = this.npcs[i];
+      npc.time += dt;
+
+      // Move along trajectory
+      npc.angle += npc.turnRate * dt;
+      const vx = Math.sin(npc.angle) * npc.speed;
+      const vz = Math.cos(npc.angle) * npc.speed;
+      npc.mesh.position.x += vx * dt;
+      npc.mesh.position.z += vz * dt;
+
+      // Wave height
+      npc.mesh.position.y = waveFunc(npc.mesh.position.x, npc.mesh.position.z);
+
+      // Rotation
+      npc.mesh.rotation.y = npc.angle;
+
+      // Pitch/roll from waves
+      const e = 1.5;
+      const hf = waveFunc(npc.mesh.position.x + Math.sin(npc.angle) * e, npc.mesh.position.z + Math.cos(npc.angle) * e);
+      const hb = waveFunc(npc.mesh.position.x - Math.sin(npc.angle) * e, npc.mesh.position.z - Math.cos(npc.angle) * e);
+      npc.mesh.rotation.x = Math.atan2(hf - hb, e * 2) * 0.5;
+
+      // Remove if too far
+      const dx = npc.mesh.position.x - boatPos.x;
+      const dz = npc.mesh.position.z - boatPos.z;
+      if (Math.sqrt(dx * dx + dz * dz) > this.spawnRadius * 2.5) {
+        scene.remove(npc.mesh);
+        npc.mesh.traverse(child => {
+          if (child.geometry) child.geometry.dispose();
+          if (child.material) child.material.dispose();
+        });
+        this.npcs.splice(i, 1);
+      }
+    }
+  }
+
+  spawnNPC(boatPos) {
+    const angle = Math.random() * Math.PI * 2;
+    const dist = this.spawnRadius * (0.5 + Math.random() * 0.5);
+    const mesh = this.createNPCBoat();
+    mesh.position.set(
+      boatPos.x + Math.cos(angle) * dist,
+      0,
+      boatPos.z + Math.sin(angle) * dist
+    );
+    scene.add(mesh);
+
+    this.npcs.push({
+      mesh,
+      speed: 2 + Math.random() * 5,
+      angle: Math.random() * Math.PI * 2,
+      turnRate: (Math.random() - 0.5) * 0.3,
+      time: 0
+    });
+  }
+}
+
+// ============================================================
+//  WAKE EFFECT
+// ============================================================
+class WakeEffect {
+  constructor() {
+    const count = 600;
+    const geo = new THREE.BufferGeometry();
+    const positions = new Float32Array(count * 3);
+    const alphas = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      positions[i * 3] = 0;
+      positions[i * 3 + 1] = 0.15;
+      positions[i * 3 + 2] = 0;
+      alphas[i] = 0;
+    }
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('alpha', new THREE.BufferAttribute(alphas, 1));
+
+    const mat = new THREE.PointsMaterial({
+      color: 0xccddee, size: 1.2, transparent: true, opacity: 0.5, depthWrite: false
+    });
+    this.mesh = new THREE.Points(geo, mat);
+    this.index = 0;
+    this.count = count;
+    scene.add(this.mesh);
+  }
+
+  emit(pos, speed) {
+    if (Math.abs(speed) < 0.5) return;
+    const p = this.mesh.geometry.attributes.position;
+    const a = this.mesh.geometry.attributes.alpha;
+
+    // Emit a few particles at the stern
+    for (let j = 0; j < 3; j++) {
+      const i = this.index;
+      p.setXYZ(i,
+        pos.x + (Math.random() - 0.5) * 2,
+        0.2,
+        pos.z + (Math.random() - 0.5) * 2
+      );
+      a.setX(i, 1.0);
+      this.index = (this.index + 1) % this.count;
+    }
+    p.needsUpdate = true;
+    a.needsUpdate = true;
+  }
+
+  update(dt) {
+    const a = this.mesh.geometry.attributes.alpha;
+    for (let i = 0; i < this.count; i++) {
+      const v = a.getX(i);
+      if (v > 0) a.setX(i, Math.max(0, v - dt * 0.3));
+    }
+    a.needsUpdate = true;
+  }
+}
+
+// ============================================================
+//  INPUT MANAGER
+// ============================================================
+class InputManager {
+  constructor() {
+    this.keys = {};
+    this.mouseX = 0;
+    this.mouseY = 0;
+    this.mouseDX = 0;
+    this.mouseDY = 0;
+    this.isPointerLocked = false;
+
+    window.addEventListener('keydown', e => { this.keys[e.code] = true; });
+    window.addEventListener('keyup', e => { this.keys[e.code] = false; });
+
+    renderer.domElement.addEventListener('click', () => {
+      renderer.domElement.requestPointerLock();
+    });
+    document.addEventListener('pointerlockchange', () => {
+      this.isPointerLocked = document.pointerLockElement === renderer.domElement;
+    });
+    document.addEventListener('mousemove', e => {
+      if (this.isPointerLocked) {
+        this.mouseDX += e.movementX;
+        this.mouseDY += e.movementY;
+      }
+    });
+  }
+
+  consumeMouseDelta() {
+    const dx = this.mouseDX;
+    const dy = this.mouseDY;
+    this.mouseDX = 0;
+    this.mouseDY = 0;
+    return { dx, dy };
+  }
+}
+
+// ============================================================
+//  CAMERA CONTROLLER
+// ============================================================
+class CameraController {
+  constructor(camera, boat) {
+    this.camera = camera;
+    this.boat = boat;
+    this.yaw = 0;
+    this.pitch = 0.25;
+    this.distance = 22;
+    this.smoothPos = new THREE.Vector3();
+    this.smoothLook = new THREE.Vector3();
+    this.initialized = false;
+  }
+
+  update(dt, input) {
+    const md = input.consumeMouseDelta();
+    this.yaw -= md.dx * 0.003;
+    this.pitch = THREE.MathUtils.clamp(this.pitch - md.dy * 0.003, -0.2, 1.2);
+
+    // Target position
+    const totalYaw = this.boat.heading + this.yaw;
+    const cx = this.boat.position.x - Math.sin(totalYaw) * this.distance * Math.cos(this.pitch);
+    const cy = this.boat.position.y + 4 + Math.sin(this.pitch) * this.distance * 0.7;
+    const cz = this.boat.position.z - Math.cos(totalYaw) * this.distance * Math.cos(this.pitch);
+    const targetPos = new THREE.Vector3(cx, cy, cz);
+
+    const lookTarget = this.boat.position.clone();
+    lookTarget.y += 2;
+
+    if (!this.initialized) {
+      this.smoothPos.copy(targetPos);
+      this.smoothLook.copy(lookTarget);
+      this.initialized = true;
+    }
+
+    const smoothFactor = 1 - Math.exp(-3.5 * dt);
+    this.smoothPos.lerp(targetPos, smoothFactor);
+    this.smoothLook.lerp(lookTarget, smoothFactor);
+
+    this.camera.position.copy(this.smoothPos);
+    this.camera.lookAt(this.smoothLook);
+  }
+}
+
+// ============================================================
+//  COMPASS
+// ============================================================
+class Compass {
+  constructor() {
+    this.canvas = document.getElementById('compass-canvas');
+    this.ctx = this.canvas.getContext('2d');
+  }
+
+  draw(heading) {
+    const ctx = this.ctx;
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    const cx = w / 2, cy = h / 2, r = 55;
+
+    ctx.clearRect(0, 0, w, h);
+
+    // Outer ring
+    ctx.beginPath();
+    ctx.arc(cx, cy, r + 8, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(0, 20, 40, 0.7)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(100, 180, 255, 0.3)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Rotating disc
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(-heading);
+
+    // Tick marks
+    for (let i = 0; i < 36; i++) {
+      const a = (i / 36) * Math.PI * 2;
+      const inner = i % 9 === 0 ? r - 18 : r - 10;
+      ctx.beginPath();
+      ctx.moveTo(Math.sin(a) * inner, -Math.cos(a) * inner);
+      ctx.lineTo(Math.sin(a) * (r - 2), -Math.cos(a) * (r - 2));
+      ctx.strokeStyle = i % 9 === 0 ? '#e0f0ff' : 'rgba(100, 180, 255, 0.4)';
+      ctx.lineWidth = i % 9 === 0 ? 2 : 1;
+      ctx.stroke();
+    }
+
+    // Cardinal letters
+    ctx.fillStyle = '#e0f0ff';
+    ctx.font = 'bold 14px Courier New';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const labels = [['N', 0], ['E', Math.PI / 2], ['S', Math.PI], ['W', -Math.PI / 2]];
+    for (const [label, a] of labels) {
+      const lr = r - 28;
+      ctx.fillStyle = label === 'N' ? '#ff5544' : '#b0d8ff';
+      ctx.fillText(label, Math.sin(a) * lr, -Math.cos(a) * lr);
+    }
+
+    ctx.restore();
+
+    // Center pointer (fixed)
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 12);
+    ctx.lineTo(cx - 5, cy + 4);
+    ctx.lineTo(cx + 5, cy + 4);
+    ctx.closePath();
+    ctx.fillStyle = '#ff4433';
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+    ctx.fillStyle = '#e0f0ff';
+    ctx.fill();
+  }
+}
+
+// ============================================================
+//  WAVE HEIGHT FUNCTION (CPU-side, for physics)
+// ============================================================
+function getWaveHeight(x, z) {
+  const t = clock.getElapsedTime();
+  let h = 0;
+  // Match the vertex shader waves (Gerstner approximation)
+  const waves = [
+    { dir: [1.0, 0.6], steep: 0.15, wl: 30, ts: 1.0 },
+    { dir: [-0.4, 1.0], steep: 0.12, wl: 20, ts: 1.1 },
+    { dir: [0.7, -0.3], steep: 0.08, wl: 12, ts: 0.9 },
+    { dir: [-0.2, -0.8], steep: 0.05, wl: 8, ts: 1.3 }
+  ];
+  for (const w of waves) {
+    const len = Math.sqrt(w.dir[0] * w.dir[0] + w.dir[1] * w.dir[1]);
+    const dx = w.dir[0] / len, dz = w.dir[1] / len;
+    const k = 6.28318 / w.wl;
+    const c = Math.sqrt(9.81 / k);
+    const f = k * (dx * x + dz * z - c * t * w.ts);
+    h += (w.steep / k) * Math.sin(f);
+  }
+  return h;
+}
+
+// ============================================================
+//  HUD UPDATE
+// ============================================================
+function updateHUD(boat, weather) {
+  const speedEl = document.getElementById('hud-speed');
+  const coordsEl = document.getElementById('hud-coords');
+  const weatherEl = document.getElementById('hud-weather-text');
+  const windEl = document.getElementById('hud-wind');
+
+  speedEl.textContent = `${boat.getSpeedKnots().toFixed(1)} kn`;
+
+  // Convert position to pseudo lat/lon
+  const lat = (boat.position.z * 0.001).toFixed(3);
+  const lon = (boat.position.x * 0.001).toFixed(3);
+  const latDir = lat >= 0 ? 'N' : 'S';
+  const lonDir = lon >= 0 ? 'E' : 'W';
+  coordsEl.textContent = `${Math.abs(lat)}°${latDir}  ${Math.abs(lon)}°${lonDir}`;
+
+  weatherEl.textContent = weather.getDisplayName();
+  windEl.textContent = `${weather.windSpeed.toFixed(0)} kn`;
+}
+
+// ============================================================
+//  INIT & MAIN LOOP
+// ============================================================
+const boat = new Boat();
+const world = new World();
+const weather = new WeatherSystem();
+const npcManager = new NPCManager();
+const wake = new WakeEffect();
+const input = new InputManager();
+const camCtrl = new CameraController(camera, boat);
+const compass = new Compass();
+
+// Hide controls hint after 8 seconds
+setTimeout(() => {
+  document.getElementById('controls-hint').style.opacity = '0';
+}, 8000);
+
+let lastTime = performance.now();
+function animate() {
+  requestAnimationFrame(animate);
+  const now = performance.now();
+  let dt = (now - lastTime) / 1000;
+  lastTime = now;
+  dt = Math.min(dt, 0.05); // cap delta
+
+  // Input
+  if (input.keys['KeyW'] || input.keys['ArrowUp']) boat.throttle = THREE.MathUtils.lerp(boat.throttle, 1, dt * 2);
+  else if (input.keys['KeyS'] || input.keys['ArrowDown']) boat.throttle = THREE.MathUtils.lerp(boat.throttle, -0.6, dt * 2);
+  else boat.throttle = THREE.MathUtils.lerp(boat.throttle, 0, dt * 1.5);
+
+  if (input.keys['KeyA'] || input.keys['ArrowLeft']) boat.rudder = THREE.MathUtils.lerp(boat.rudder, -1, dt * 3);
+  else if (input.keys['KeyD'] || input.keys['ArrowRight']) boat.rudder = THREE.MathUtils.lerp(boat.rudder, 1, dt * 3);
+  else boat.rudder = THREE.MathUtils.lerp(boat.rudder, 0, dt * 3);
+
+  // Update systems
+  boat.update(dt, getWaveHeight);
+  world.update(boat.position);
+  weather.update(dt, boat.position);
+  npcManager.update(dt, boat.position, getWaveHeight);
+  wake.emit(boat.group.localToWorld(boat.wakePos.clone()), boat.speed);
+  wake.update(dt);
+  camCtrl.update(dt, input);
+
+  // Move water tile with boat
+  waterMesh.position.x = Math.floor(boat.position.x / 10) * 10;
+  waterMesh.position.z = Math.floor(boat.position.z / 10) * 10;
+
+  // Update shader uniforms
+  waterUniforms.uTime.value = clock.getElapsedTime();
+  waterUniforms.uCameraPos.value.copy(camera.position);
+
+  // Sun follows boat (shadow coverage)
+  sunLight.position.set(boat.position.x + 100, 80, boat.position.z + 50);
+  sunLight.target.position.copy(boat.position);
+
+  // HUD
+  updateHUD(boat, weather);
+  compass.draw(boat.heading);
+
+  renderer.render(scene, camera);
+}
+
+// Handle resize
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+animate();
+
+</script>
+</body>
+</html>
